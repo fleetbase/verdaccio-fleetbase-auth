@@ -1,5 +1,6 @@
 import { IPluginAuth, AuthPluginPackage, Callback, Config, RemoteUser, AllowAccess, AuthAccessCallback, PackageAccess, Logger } from '@verdaccio/types';
-import { getConflict, getForbidden } from '@verdaccio/commons-api';
+import { getUnauthorized, getForbidden, getCode, HTTP_STATUS } from '@verdaccio/commons-api';
+import axios from 'axios';
 import { createFleetbaseClient, IFleetbaseClient } from './fleetbaseClient';
 import { FleetbaseRegistryAuthConfig } from './config';
 import { Application } from 'express';
@@ -41,26 +42,53 @@ export default class FleetbaseAuthPlugin implements IPluginAuth<Config> {
 
             callback(null, groups);
         } catch (error) {
-            const errorMessage = error instanceof Error ? error.message : 'Authentication failed for creating developer account';
-            const conflict = getConflict(errorMessage);
+            // Invalid credentials (or an unreachable Fleetbase API) must surface as 401, never 409.
+            const errorMessage = this.extractErrorMessage(error, 'Authentication failed');
             this.logger.debug({ error: errorMessage }, 'Auth::authenticate() - Authentication failed with error: @{error}');
-            callback(conflict);
+            callback(getUnauthorized(errorMessage));
         }
     }
 
     public async adduser(identity: string, password: string, callback: Callback): Promise<void> {
-        this.logger.debug({ identity, password }, 'Auth::addUser() - Creating registry user with identity: @{identity} and password: @{password}');
+        // Never log the password or the issued token.
+        this.logger.debug({ identity }, 'Auth::addUser() - Creating registry user with identity: @{identity}');
         try {
-            const response = await this.fleetbaseClient.post('auth/add-user', { identity, password });
-            this.logger.debug({ response: response.data }, 'Auth::addUser() - Response from Fleetbase: @{response}');
-            const { token } = response.data;
-            this.logger.debug({ token }, 'Auth::addUser() - Token Generated: @{token}');
+            await this.fleetbaseClient.post('auth/add-user', { identity, password });
+            this.logger.debug({ identity }, 'Auth::addUser() - Registry user created for identity: @{identity}');
 
             callback(null, true);
         } catch (error) {
-            // Handle errors and call the callback with the error
-            callback(error);
+            const errorMessage = this.extractErrorMessage(error, 'Authentication failed for creating developer account');
+            const status = this.extractClientErrorStatus(error) ?? HTTP_STATUS.UNAUTHORIZED;
+            this.logger.debug({ error: errorMessage, status }, 'Auth::addUser() - Failed with error: @{error} (status @{status})');
+            callback(getCode(status, errorMessage));
         }
+    }
+
+    /**
+     * Prefer the message returned by the Fleetbase API, then the error's own message, then the fallback.
+     */
+    private extractErrorMessage(error: unknown, fallback: string): string {
+        if (axios.isAxiosError(error)) {
+            const data = error.response?.data as { message?: string; error?: string } | undefined;
+            if (data && typeof data === 'object') {
+                if (typeof data.message === 'string' && data.message) return data.message;
+                if (typeof data.error === 'string' && data.error) return data.error;
+            }
+            return error.message || fallback;
+        }
+        return error instanceof Error && error.message ? error.message : fallback;
+    }
+
+    /**
+     * Returns the upstream 4xx status when the Fleetbase API answered with one, otherwise undefined.
+     */
+    private extractClientErrorStatus(error: unknown): number | undefined {
+        if (axios.isAxiosError(error) && error.response) {
+            const status = error.response.status;
+            if (status >= 400 && status < 500) return status;
+        }
+        return undefined;
     }
 
     public async allow_access(user: RemoteUser, pkg: (Config & PackageAccess) | (AllowAccess & PackageAccess), callback: AuthAccessCallback): Promise<void> {
